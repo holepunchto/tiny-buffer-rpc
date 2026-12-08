@@ -26,6 +26,22 @@ const REQUEST = MESSAGE_SEND | MESSAGE_REQUEST
 
 const { Header, Message, ErrorMessage } = require('./messages.js')
 
+function decodeError(state) {
+  const { errno, message, stack, code } = ErrorMessage.decode(state)
+  const err = new Error()
+  err.errno = errno
+  err.message = message
+  err.stack = stack
+  err.code = code
+  return err
+}
+
+function unsupportedMethodError() {
+  const err = new Error('Got a request for an unsupported method')
+  err.code = 'ERR_UNSUPPORTED_METHOD'
+  return err
+}
+
 class Request {
   constructor(method, id, type, data) {
     this.type = type
@@ -130,11 +146,11 @@ class RPCStream extends Duplex {
   }
 
   _open(cb) {
-    this._sendOpen()
-
     if (this._initiator) {
       this._openCallback = cb
+      this._sendOpen()
     } else {
+      this._sendOpen()
       cb()
     }
   }
@@ -175,6 +191,7 @@ class RPCStream extends Duplex {
 
   _predestroy() {
     this._initiatedDestroy = true
+    this._continueOpen(null)
     this._continueWrite(null)
   }
 
@@ -254,8 +271,9 @@ class Method {
 
   _handleStreamClose(id, bitfield, state) {
     const stream = this._streams[id]
+    if (!stream) return
     if (bitfield & STREAM_HAS_ERROR) {
-      const err = ErrorMessage.decode(state)
+      const err = decodeError(state)
       stream._remoteClosed(err)
     } else {
       stream._remoteClosed(null)
@@ -341,13 +359,7 @@ class Method {
   _handleResponse(req, bitfield, state) {
     if (this.destroyed) return
     if (bitfield & MESSAGE_ERROR) {
-      const { errno, message, stack, code } = ErrorMessage.decode(state)
-      const err = new Error()
-      err.errno = errno
-      err.message = message
-      err.stack = stack
-      err.code = code
-      req.reject(err)
+      req.reject(decodeError(state))
     } else {
       req.resolve(this._response.decode(state))
     }
@@ -441,14 +453,41 @@ module.exports = class TinyBufferRPC {
     this._pending = []
   }
 
+  _handleUnsupportedMethod(id, bitfield, method) {
+    if (bitfield & MESSAGE_REQUEST) {
+      this._sendMessage({
+        bitfield: MESSAGE_ERROR,
+        id,
+        method,
+        data: c.encode(ErrorMessage, unsupportedMethodError())
+      })
+      return false
+    }
+
+    if (bitfield & STREAM_OPEN && bitfield & STREAM_IS_INITIATOR) {
+      this._sendMessage({
+        bitfield: MESSAGE_SEND | STREAM_CLOSE | STREAM_HAS_ERROR,
+        id,
+        method,
+        data: c.encode(ErrorMessage, unsupportedMethodError())
+      })
+      return true
+    }
+
+    return Boolean(bitfield & (STREAM_PAUSE | STREAM_RESUME | STREAM_END))
+  }
+
   recv(buf) {
     const state = { start: 0, end: buf.length, buffer: buf }
     while (state.start < state.end) {
       const { id, bitfield, method } = Header.decode(state)
       if (bitfield & REQUEST) {
         const handler = this._handlers[method]
-        if (!handler) throw new Error('Got a request for an unsupported method')
-        else handler._handleRequest(id, bitfield, state)
+        if (!handler) {
+          if (this._handleUnsupportedMethod(id, bitfield, method)) continue
+          return
+        }
+        handler._handleRequest(id, bitfield, state)
       } else {
         const req = this._reqs[id]
         const handler = this._handlers[method]

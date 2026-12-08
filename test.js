@@ -523,3 +523,191 @@ test('dedup bidirectional stream', async (t) => {
     rpc1.recv(data)
   }
 })
+
+test('unsupported method request rejects cleanly without throwing in recv', async (t) => {
+  const rpc1 = new RPC(send1)
+  const rpc2 = new RPC(send2)
+
+  rpc1.register(0, {
+    request: c.string,
+    response: c.string,
+    onrequest: (data) => data
+  })
+  const echo = rpc2.register(0, {
+    request: c.string,
+    response: c.string
+  })
+  const missing = rpc2.register(42, {
+    request: c.string,
+    response: c.string
+  })
+
+  try {
+    await missing.request('probe')
+    t.fail('expected unsupported method request to reject')
+  } catch (err) {
+    t.ok(err instanceof Error)
+    t.is(err.code, 'ERR_UNSUPPORTED_METHOD')
+    t.is(err.message, 'Got a request for an unsupported method')
+  }
+
+  t.is(await echo.request('still alive'), 'still alive')
+
+  function send1(data) {
+    rpc2.recv(data)
+  }
+  function send2(data) {
+    rpc1.recv(data)
+  }
+})
+
+test('unsupported method send is ignored cleanly without breaking connection', async (t) => {
+  const rpc1 = new RPC(send1)
+  const rpc2 = new RPC(send2)
+
+  rpc1.register(0, {
+    request: c.string,
+    response: c.string,
+    onrequest: (data) => data
+  })
+  const echo = rpc2.register(0, {
+    request: c.string,
+    response: c.string
+  })
+  const missing = rpc2.register(42, {
+    request: c.string,
+    response: c.string
+  })
+
+  missing.send('fire and forget')
+  t.is(await echo.request('still alive'), 'still alive')
+
+  function send1(data) {
+    rpc2.recv(data)
+  }
+  function send2(data) {
+    rpc1.recv(data)
+  }
+})
+
+test('unsupported method stream destroys initiator with error without breaking connection', async (t) => {
+  const rpc1 = new RPC(send1)
+  const rpc2 = new RPC(send2)
+
+  rpc1.register(0, {
+    request: c.string,
+    response: c.string,
+    onrequest: (data) => data
+  })
+  const echo = rpc2.register(0, {
+    request: c.string,
+    response: c.string
+  })
+  const missing = rpc2.register(42, {
+    request: c.uint,
+    response: c.uint
+  })
+
+  const s = missing.createRequestStream()
+  let streamErr = null
+  s.on('error', (err) => {
+    streamErr = err
+  })
+  await new Promise((resolve) => {
+    s.on('close', resolve)
+  })
+  t.ok(streamErr instanceof Error)
+  t.is(streamErr.code, 'ERR_UNSUPPORTED_METHOD')
+  t.is(streamErr.message, 'Got a request for an unsupported method')
+
+  t.is(await echo.request('still alive'), 'still alive')
+
+  function send1(data) {
+    rpc2.recv(data)
+  }
+  function send2(data) {
+    rpc1.recv(data)
+  }
+})
+
+test('unsupported method stream with async transport destroys cleanly', async (t) => {
+  const rpc1 = new RPC(send1)
+  const rpc2 = new RPC(send2)
+
+  rpc1.register(0, {
+    request: c.string,
+    response: c.string,
+    onrequest: (data) => data
+  })
+  const echo = rpc2.register(0, {
+    request: c.string,
+    response: c.string
+  })
+  const missing = rpc2.register(42, {
+    request: c.uint,
+    response: c.uint
+  })
+
+  const s = missing.createRequestStream()
+  s.write(1)
+  let streamErr = null
+  s.on('error', (err) => {
+    streamErr = err
+  })
+  await new Promise((resolve) => {
+    s.on('close', resolve)
+  })
+  t.ok(streamErr instanceof Error)
+  t.is(streamErr.code, 'ERR_UNSUPPORTED_METHOD')
+
+  t.is(await echo.request('still alive'), 'still alive')
+
+  function send1(data) {
+    queueMicrotask(() => rpc2.recv(data))
+  }
+  function send2(data) {
+    queueMicrotask(() => rpc1.recv(data))
+  }
+})
+
+test('remote stream destroy error decodes to Error instance', async (t) => {
+  const rpc1 = new RPC(send1)
+  const rpc2 = new RPC(send2)
+
+  rpc1.register(0, {
+    request: c.uint,
+    response: c.uint,
+    onstream: (stream) => {
+      stream.on('error', () => {})
+      stream.on('data', () => {
+        const err = new Error('boom')
+        err.code = 'ERR_BOOM'
+        stream.destroy(err)
+      })
+    }
+  })
+  const ping = rpc2.register(0, {
+    request: c.uint,
+    response: c.uint
+  })
+
+  const s = ping.createRequestStream()
+  s.write(1)
+  let streamErr = null
+  s.on('error', (err) => {
+    streamErr = err
+  })
+  await new Promise((resolve) => {
+    s.on('close', resolve)
+  })
+  t.ok(streamErr instanceof Error)
+  t.is(streamErr.message, 'boom')
+  t.is(streamErr.code, 'ERR_BOOM')
+
+  function send1(data) {
+    rpc2.recv(data)
+  }
+  function send2(data) {
+    rpc1.recv(data)
+  }
+})
